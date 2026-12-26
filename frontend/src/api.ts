@@ -110,6 +110,7 @@ export interface Session {
   jobId?: string;
 }
 export interface Status {
+  service?: boolean;
   version: string;
   device: string;
   os: string;

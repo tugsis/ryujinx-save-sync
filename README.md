@@ -164,6 +164,8 @@ C:\Users\사용자\RyuSync-Test-날짜\Ryujinx
 
 ## SteamOS에서 사용하기
 
+EmuDeck을 사용한다면 [서비스와 Steam ROM Manager 연결](#emudeck)을 먼저 확인하세요.
+
 ### 1. Windows에서 Linux 배포 폴더 만들기
 
 SteamOS 시스템에 SDK를 설치하는 대신, 위에서 준비한 **Windows 저장소 루트**에서 Linux용 배포 폴더를 만들 수 있습니다. 프론트엔드를 변경했다면 먼저 다시 빌드합니다.
@@ -500,3 +502,36 @@ PLAN.md                   최종 목표 기획
 실제 SteamOS Gaming Mode의 창 포커스·모드 전환·절전 복귀·Steam 강제 중지, Flatpak 브라우저 및 Windows 앱 창은 별도 실기기 확인이 필요합니다. 구현과 검증 범위는 [Deck UI 기획](docs/ui-steamos/PLAN.md)을 참고하세요.
 
 개발 검증: 프론트엔드/API 빌드 후 `python3 tests/deck_launcher_integration.py`, Google Chrome이 있는 Linux에서 `python3 tests/deck_ui.py`를 실행합니다. Chrome과 Xvfb가 있는 Linux에서는 `python3 tests/deck_window_smoke.py`로 실제 앱 창의 열기·닫기·런처 대기를 검증할 수 있습니다.
+
+
+<a id="emudeck"></a>
+## EmuDeck과 Steam ROM Manager 연결
+
+Linux x64에서 Ryujinx를 사용할 때 적용합니다. 게임과 기존 서버를 종료하고 고정된 설치 폴더에 압축을 풀어 Desktop Mode에서 진행하세요. 사용자 서비스는 로그인 시 시작하며 sudo가 필요 없습니다.
+
+```bash
+cd /home/deck/Applications/RyuSync
+chmod +x ryusync
+./ryusync service install
+./ryusync service status
+./ryusync deck
+```
+
+1. Deck 화면은 Chromium이나 Chrome이 필요합니다. 일반 브라우저는 `./ryusync open`을 사용하세요. 서버·비밀번호를 설정하고 기본 Ryujinx 데이터 루트에서 게임을 탐색·등록한 뒤 수동 동기화를 먼저 확인하세요. 서비스 재시작 후 자동 인증하려면 해당 사용자 환경에서 이용 가능한 비밀번호 저장 방식을 선택하세요.
+2. 기존 Steam ROM Manager Ryujinx 파서의 실행 파일과 인자를 기록해 둡니다. 실행 파일을 `/home/deck/Applications/RyuSync/ryusync`로 바꾸고 원래 인자 맨 앞에 아래 한 줄과 공백을 추가합니다. 원래 인자에 있는 전체 화면 옵션, ROM 경로 변수와 따옴표를 유지하세요. SD 카드 설치는 원본 스크립트의 실제 절대 경로를 사용하세요.
+
+   ```text
+   emudeck --deck --script "/home/deck/Emulation/tools/launchers/ryujinx.sh" --
+   ```
+
+3. 미리보기에서 게임 한 개를 확인하고 바로가기를 다시 생성합니다. Proton 강제 사용은 해제하세요. Ryujinx 자체만 실행할 때는 ROM 인자를 생략할 수 있습니다. 아래는 터미널에서 테스트하는 예입니다.
+
+```bash
+./ryusync emudeck --deck --script "/home/deck/Emulation/tools/launchers/ryujinx.sh" -- --fullscreen "/home/deck/Emulation/roms/switch/My Game.xci"
+```
+
+기본 경로가 `~/Emulation/tools/launchers/ryujinx.sh`이면 `--script`와 경로를 생략할 수 있습니다. `--` 뒤는 모두 원본 스크립트에 전달합니다. 기본적으로 기본 Ryujinx의 활성 게임 전체를 동기화하며 ROM 이름으로 게임을 추측하지 않습니다. 특정 동기화 그룹은 구분자 앞에 `--launch-profile ID`를 지정합니다. 이 모드에서 프로필의 실행 인자와 실행 파일은 사용하지 않습니다. 서비스 설치 시 `--data-dir`을 지정했다면 바로가기에도 구분자 앞에 같은 경로를 추가하세요.
+
+서버가 실행 중이어야 하며 시작 전 동기화가 실패하면 게임을 열지 않습니다. 충돌 해결 후 다시 실행하세요. 정상 종료 시 스크립트와 하위 프로세스가 끝난 뒤 동기화합니다. Flatpak이나 외부 서비스로 실행을 넘기는 방식은 종료 추적을 보장하지 않습니다. 스크립트 오류, Steam 강제 중지, 서비스 재시작이 발생하면 게임 종료를 확인하고 수동 동기화하세요.
+
+서비스 파일은 사용자 설정 폴더의 `systemd/user/ryusync.service`에 생성됩니다. 상태 확인은 `./ryusync service status`, 로그는 `journalctl --user -u ryusync.service -n 50`을 사용하세요. 게임과 동기화가 끝난 뒤 `./ryusync service remove`로 중지 및 자동 시작을 해제할 수 있습니다. 설정·세이브는 보존됩니다. 설치 경로를 바꿀 때는 기존 서비스 제거 후 다시 설치하세요. 직접 만든 같은 이름의 서비스는 덮어쓰지 않습니다. 원래 실행 방식으로 돌아가려면 파서의 실행 파일과 인자를 복원하고 바로가기를 다시 생성하세요.

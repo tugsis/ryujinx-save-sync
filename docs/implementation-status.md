@@ -1,4 +1,4 @@
-# 구현 현황 — 0.2.0-alpha.5 소스
+# 구현 현황 — 0.3.0-alpha.1 소스
 
 PLAN.md는 제품의 최종 요구사항입니다. 이 문서는 현재 구현과 검증 범위를 구분합니다.
 
@@ -6,6 +6,8 @@ PLAN.md는 제품의 최종 요구사항입니다. 이 문서는 현재 구현�
 |---|---|
 | .NET 로컬 HTTP 백엔드와 React 설정 화면 | 구현, 빌드 확인 |
 | Deck UI·Steam 설정 창 | 같은 백엔드의 큰 설정/동기화 화면, 기존 UI 전환, `deck` 앱 창과 `launch --deck` 문제 해결 창 구현. Chromium 필요, SteamOS Gaming Mode 실기기 검증 남음 |
+| Linux 사용자 서비스 | 로그인 자동 시작·상태 확인·제거 명령 구현. systemctl 모의 테스트, 실제 Deck 로그인 검증 필요 |
+| EmuDeck Ryujinx | Steam 클라이언트에서 원본 스크립트와 자식 프로세스 대기, 전후 동기화 구현. Steam ROM Manager 파서 설정은 수동 |
 | SQLite 설정·이력·기준 버전·저널 | 구현 |
 | 게임·User Save 인덱스 자동 탐색 | 고정 IMKV 형식 구현, 합성 데이터 테스트 통과 |
 | 게임 이름·썸네일 | Yuzu 이름 캐시·이름 직접 지정·선택적 Nlib API 조회·기기 내 이미지 캐시 구현 |

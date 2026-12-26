@@ -10,18 +10,22 @@ static string? Option(string[] args, string name)
 {
     var i = Array.IndexOf(args, name); return i >= 0 && i + 1 < args.Length ? args[i + 1] : null;
 }
+var separator = args.FirstOrDefault() == "emudeck" ? Array.IndexOf(args, "--") : -1;
+var forwarded = separator < 0 ? Array.Empty<string>() : args[(separator + 1)..];
+if (separator >= 0) args = args[..separator];
 var root = Option(args, "--data-dir") ?? Environment.GetEnvironmentVariable("RYUSYNC_DATA_DIR") ??
     (OperatingSystem.IsWindows() ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RyuSync-v2") :
     Path.Combine(Environment.GetEnvironmentVariable("XDG_STATE_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local", "state"), "ryusync-v2"));
 root = Path.GetFullPath(root);
 var command = args.FirstOrDefault() ?? "serve";
-if (command is "launch" or "open" or "deck")
+if (command == "service") return await UserService.Run(args.ElementAtOrDefault(1), root, Option(args, "--port") ?? "17843");
+if (command is "launch" or "open" or "deck" or "emudeck")
 {
-    return await LauncherClient.Run(command, root, args);
+    return await LauncherClient.Run(command, root, args, forwarded);
 }
 if (command is not "serve" and not "--data-dir" and not "--port")
 {
-    Console.Error.WriteLine("사용법: ryusync [serve|open|deck|launch] [--data-dir PATH] [--port 17843]"); return 2;
+    Console.Error.WriteLine("사용법: ryusync [serve|open|deck|launch|emudeck|service] [--data-dir PATH] [--port 17843]"); return 2;
 }
 var port = int.TryParse(Option(args, "--port"), out var customPort) ? customPort : 17843;
 if (port is < 1024 or > 65535) throw new UserError("포트는 1024~65535여야 합니다.");
@@ -81,7 +85,7 @@ app.MapPost("/api/ui-ticket", (HttpContext ctx) => ctx.Request.Headers["X-RyuSyn
 var appVersion = System.Reflection.Assembly.GetExecutingAssembly()
     .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
     .Cast<System.Reflection.AssemblyInformationalVersionAttribute>().Single().InformationalVersion.Split('+')[0];
-app.MapGet("/api/status", () => new { version = appVersion, device = db.Settings.DeviceName, os = OperatingSystem.IsWindows() ? "Windows" : "Linux / SteamOS", credentialUnlocked = coordinator.HasCredential, launch = coordinator.ActiveLaunch, pendingUploads = db.List<PendingUpload>("pending").Count, recovery = db.List<ApplyJournal>("journal").Count });
+app.MapGet("/api/status", () => new { version = appVersion, service = args.Contains("--service"), device = db.Settings.DeviceName, os = OperatingSystem.IsWindows() ? "Windows" : "Linux / SteamOS", credentialUnlocked = coordinator.HasCredential, launch = coordinator.ActiveLaunch, pendingUploads = db.List<PendingUpload>("pending").Count, recovery = db.List<ApplyJournal>("journal").Count });
 app.MapGet("/api/settings", () => db.Settings);
 app.MapPut("/api/settings", async (AppSettings settings) => await coordinator.SaveSettings(settings));
 app.MapPost("/api/storage/unlock", (CredentialRequest request) => { coordinator.Unlock(request.Password); return Results.Ok(new { unlocked = coordinator.HasCredential }); });
@@ -128,12 +132,25 @@ app.MapGet("/api/jobs", () => db.List<Job>("job").OrderByDescending(x => x.Creat
 app.MapGet("/api/jobs/{id}", (string id) => db.Get<Job>("job", id) is Job job ? Results.Ok(job) : Results.NotFound());
 app.MapGet("/api/backups", () => db.List<Backup>("backup").OrderByDescending(x => x.CreatedAt));
 app.MapPost("/api/launch-sessions", (LaunchRequest request) => Results.Accepted(value: coordinator.StartLaunch(request.LaunchProfileId)));
+app.MapPost("/api/emudeck", (EmuDeckRequest request, HttpContext context) =>
+    context.Request.Headers["X-RyuSync-Agent"] == instanceSecret
+        ? Results.Accepted(value: coordinator.StartLaunch(request.LaunchProfileId, request.ClientPid))
+        : Results.Unauthorized());
+app.MapPost("/api/emudeck/{id}/exit", (string id, EmuDeckExit request, HttpContext context) =>
+{
+    if (context.Request.Headers["X-RyuSync-Agent"] != instanceSecret) return Results.Unauthorized();
+    coordinator.EndEmuDeck(id, request.Success);
+    return Results.NoContent();
+});
 app.MapGet("/api/launch-sessions", () => db.List<LaunchSession>("launch").OrderByDescending(x => x.CreatedAt).Take(20));
 app.MapGet("/api/launch-sessions/{id}", (string id) => db.Get<LaunchSession>("launch", id) is LaunchSession s ? Results.Ok(s) : Results.NotFound());
 app.UseDefaultFiles(); app.UseStaticFiles(); app.MapFallbackToFile("index.html");
 coordinator.RecoverLaunches();
+if (!args.Contains("--service"))
+{
 Console.WriteLine("RyuSync 설정: " + url + "/#token=" + Ticket());
 Console.WriteLine("접속 링크는 로컬 설정 권한을 포함합니다. 공유하지 마세요. Ctrl+C로 종료합니다.");
+}
 await app.RunAsync();
 return 0;
 
@@ -145,6 +162,8 @@ record SaveCredentialRequest(string Password, bool Persist, string ExpectedConne
 record CredentialConnectionRequest(string ExpectedConnectionId);
 record RegisterRequest(string DiscoveryId, string Slot, string? InstallationId = null, string? GameVersion = null, string? RestoreReservationId = null);
 record CompatibilityRequest(string State, string ExpectedLocalHash, string[] ExpectedHeads);
+record EmuDeckRequest(int ClientPid, string? LaunchProfileId);
+record EmuDeckExit(bool Success);
 record LaunchRequest(string? LaunchProfileId = null);
 record LegacyImportRequest(string SourceRoot);
 record LegacyRevisionRequest(string BindingId, string RevisionId);
@@ -164,10 +183,11 @@ static class LauncherClient
     {
         try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); } catch { Console.WriteLine("브라우저에서 열기: " + url); }
     }
-    public static async Task<int> Run(string command, string root, string[] args)
+    public static async Task<int> Run(string command, string root, string[] args, string[] forwarded)
     {
         try
         {
+            var emu = command == "emudeck" ? EmuDeck.Prepare(args, forwarded) : null;
             var deck = command == "deck" || args.Contains("--deck");
             var browser = deck ? DeckBrowser.Find(OptionValue(args, "--browser")) : null;
             if (deck && browser is null) throw new UserError("Deck 창에는 Chromium 또는 Chrome이 필요합니다. SteamOS Desktop Mode의 Discover에서 Chromium을 설치하세요. 일반 브라우저는 ryusync open으로 열 수 있습니다.");
@@ -187,6 +207,7 @@ static class LauncherClient
             }
             if (!await Connect())
             {
+                if (emu != null) throw new UserError("백엔드가 필요합니다. service install 또는 serve를 먼저 실행하세요.");
                 var executable = Environment.ProcessPath!; var start = new ProcessStartInfo(executable) { UseShellExecute = false };
                 if (Path.GetFileNameWithoutExtension(executable) == "dotnet") start.ArgumentList.Add(typeof(LauncherClient).Assembly.Location);
                 start.ArgumentList.Add("serve"); start.ArgumentList.Add("--data-dir"); start.ArgumentList.Add(root);
@@ -205,7 +226,10 @@ static class LauncherClient
                 else OpenBrowser(browserUrl);
             }
             if (command is "open" or "deck") { await ShowUi(); return 0; }
-            using var launched = await client.PostAsJsonAsync(info.Url + "/api/launch-sessions", new { launchProfileId = OptionValue(args, "--launch-profile") });
+            var profile = OptionValue(args, "--launch-profile");
+            using var launched = emu == null
+                ? await client.PostAsJsonAsync(info.Url + "/api/launch-sessions", new LaunchRequest(profile))
+                : await client.PostAsJsonAsync(info.Url + "/api/emudeck", new EmuDeckRequest(Environment.ProcessId, profile));
             if (!launched.IsSuccessStatusCode) { Console.Error.WriteLine(await launched.Content.ReadAsStringAsync()); await ShowUi(); return 1; }
             var session = await launched.Content.ReadFromJsonAsync<LaunchSession>(JsonDefaults.Options) ?? throw new UserError("실행 세션 응답이 없습니다.");
             Console.WriteLine("실행 전 동기화 중…"); string previous = "";
@@ -213,6 +237,15 @@ static class LauncherClient
             {
                 session = await client.GetFromJsonAsync<LaunchSession>(info.Url + "/api/launch-sessions/" + session.Id, JsonDefaults.Options) ?? throw new UserError("실행 세션을 찾지 못했습니다.");
                 if (session.Status != previous) { Console.WriteLine(session.Message); previous = session.Status; }
+                if (emu != null && session.Status == "playing")
+                {
+                    var success = false;
+                    try { success = await EmuDeck.Play(emu); }
+                    catch (Exception ex) { Console.Error.WriteLine(ex.Message); }
+                    emu = null;
+                    using var done = await client.PostAsJsonAsync(info.Url + "/api/emudeck/" + session.Id + "/exit", new EmuDeckExit(success));
+                    done.EnsureSuccessStatusCode();
+                }
                 if (session.Status == "completed") return 0;
                 if (session.Status is "blocked" or "failed" or "needs-attention") { await ShowUi(); return 1; }
                 await Task.Delay(500);

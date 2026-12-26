@@ -87,7 +87,15 @@ export function DeckView(p: Props) {
             {advanced && <div>{installation.id !== "legacy" && <><label className="field">커스텀 NAND <small>선택</small><input value={installation.nandRoot} onChange={e => updateInstallation({ nandRoot: e.target.value })} /></label><label className="field">빌드 <small>선택</small><input value={installation.build} onChange={e => updateInstallation({ build: e.target.value })} /></label></>}<label className="field">작업 폴더 <small>선택</small><input value={installation.workingDirectory} onChange={e => updateInstallation({ workingDirectory: e.target.value })} /></label><label className="field">실행 인수 <small>한 줄에 하나 · 선택</small><textarea value={installation.arguments.join("\n")} onChange={e => updateInstallation({ arguments: e.target.value.split("\n") })} /></label></div>}
             <button disabled={!installation.name.trim() || (!installation.dataRoot.trim() && !(installation.kind === "yuzu" && installation.nandRoot.trim()))} onClick={() => p.run(() => p.scan(installation.id, p.dirty))}>{p.dirty ? "저장 후 게임 탐색" : "게임 탐색"}</button><p>탐색 결과의 게임 등록은 기존 상세 화면에서 이어집니다.</p>
           </fieldset>}
-          {section === "steam" && <><h2>Steam 바로가기 두 가지</h2><p><strong>설정·동기화 화면:</strong> 대상은 ryusync 실행 파일, 실행 옵션은 아래처럼 등록하세요.</p><code className="code-block">deck</code><p>실행할 때 새 인증 링크를 만들고 앱 창을 엽니다. URL이나 토큰을 Steam에 저장하지 않습니다. SteamOS에서는 Chromium/Chrome이 필요하며 Proton 강제 사용은 해제하세요.</p><p><strong>게임 실행 전·후 동기화:</strong></p><code className="code-block">launch --deck</code>{p.profiles.map(profile => <div key={profile.id}><strong>{profile.name}</strong><code className="code-block">launch --deck --launch-profile {profile.id}</code></div>)}<p>충돌·인증 문제로 게임이 보류되면 Deck 창에서 해결한 뒤 Steam 바로가기를 다시 실행하세요. 백엔드를 서비스로 실행하면 창을 닫아도 백엔드를 유지할 수 있습니다.</p><button onClick={() => p.detailed("settings")}>상세 실행 프로필 설정</button></>}
+          {section === "steam" && <><h2>Steam 바로가기</h2>
+          {p.status?.os?.includes("Linux") && <>
+            <h3>EmuDeck · Ryujinx</h3>
+            <p>{p.status.service ? "백그라운드 사용자 서비스로 실행 중입니다." : "일반 실행 중입니다. 로그인 시 자동 시작하려면 게임과 서버를 종료하고 설치 폴더에서 아래 명령을 실행하세요."}</p>
+            <code className="code-block">{p.status.service ? "./ryusync service status" : "./ryusync service install"}</code>
+            <p>Steam ROM Manager에서 실행 파일을 ryusync로 지정하고 기존 게임 인자 앞에 다음 옵션을 추가하세요.</p>
+            <code className="code-block">emudeck --deck --script "/home/deck/Emulation/tools/launchers/ryujinx.sh" --</code>
+            <p>SD 카드 설치는 원본 스크립트 경로로 변경하세요. 기본 Ryujinx에 등록하고 활성화한 게임을 동기화합니다.</p>
+          </>}<p><strong>설정·동기화 화면:</strong> 대상은 ryusync 실행 파일, 실행 옵션은 아래처럼 등록하세요.</p><code className="code-block">deck</code><p>실행할 때 새 인증 링크를 만들고 앱 창을 엽니다. URL이나 토큰을 Steam에 저장하지 않습니다. SteamOS에서는 Chromium/Chrome이 필요하며 Proton 강제 사용은 해제하세요.</p><p><strong>게임 실행 전·후 동기화:</strong></p><code className="code-block">launch --deck</code>{p.profiles.map(profile => <div key={profile.id}><strong>{profile.name}</strong><code className="code-block">launch --deck --launch-profile {profile.id}</code></div>)}<p>충돌·인증 문제로 게임이 보류되면 Deck 창에서 해결한 뒤 Steam 바로가기를 다시 실행하세요. 백엔드를 서비스로 실행하면 창을 닫아도 백엔드를 유지할 수 있습니다.</p><button onClick={() => p.detailed("settings")}>상세 실행 프로필 설정</button></>}
           {settingsDisabled && <p>게임 실행·동기화 작업이 끝나면 설정을 변경할 수 있습니다.</p>}
         </div></section>
       </div>}

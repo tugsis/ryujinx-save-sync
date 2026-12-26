@@ -356,11 +356,16 @@ public sealed class Coordinator
     public Job StartSync(string? bindingId, string source = "web", Resolution? resolution = null)
     {
         if (bindingId is not null && !db.List<Binding>("binding").Any(x => x.Id == bindingId)) throw new UserError("등록된 게임이 없습니다.");
-        var active = ActiveLaunch;
-        var job = new Job(Guid.NewGuid().ToString("N"), "sync", source, active is null ? "queued" : "waiting", active is null ? "동기화 대기 중" : "에뮬레이터 종료 후 동기화합니다.", DateTimeOffset.UtcNow, []);
-        db.Put("job", job.Id, job); db.Put("sync-request", job.Id, new QueuedSyncRequest(job.Id, bindingId, resolution));
-        if (active is null) _ = Task.Run(() => RunJob(job, bindingId, resolution));
-        return job;
+        lock (launchLock)
+        {
+            // Requests during post-sync run behind the gate after the current batch.
+            var wait = ActiveLaunch is { Status: "preparing" or "playing" };
+            var job = new Job(Guid.NewGuid().ToString("N"), "sync", source, wait ? "waiting" : "queued", wait ? "에뮬레이터 종료 후 동기화합니다." : "동기화 대기 중", DateTimeOffset.UtcNow, []);
+            db.Put("job", job.Id, job);
+            db.Put("sync-request", job.Id, new QueuedSyncRequest(job.Id, bindingId, resolution));
+            if (!wait) _ = Task.Run(() => RunJob(job, bindingId, resolution));
+            return job;
+        }
     }
     private void VerifyBinding(Binding b)
     {
@@ -424,7 +429,19 @@ public sealed class Coordinator
         }
         finally { gate.Release(); }
     }
-    public LaunchSession StartLaunch(string? profileId = null)
+    private TaskCompletionSource<bool>? emuDeckExit;
+
+    public void EndEmuDeck(string id, bool success)
+    {
+        lock (launchLock)
+        {
+            if (ActiveLaunch is not { Status: "playing" } active || active.Id != id ||
+                emuDeckExit?.TrySetResult(success) != true)
+                throw new UserError("유효한 EmuDeck 실행 세션이 없습니다.");
+        }
+    }
+
+    public LaunchSession StartLaunch(string? profileId = null, int? clientPid = null)
     {
         lock (launchLock)
         {
@@ -434,16 +451,28 @@ public sealed class Coordinator
                 if (ActiveLaunch is not null || launchTask is { IsCompleted: false }) throw new UserError("이미 실행 준비 또는 플레이 중입니다.");
                 var profile = Launch(profileId);
                 if (db.List<RestoreReservation>("restore-reservation").Any(r => r.InstallationId == profile.InstallationId)) throw new UserError("서버 복원이 예약된 게임은 에뮬레이터를 수동 실행해 초기화한 뒤 종료하고 탐색·연결하세요.");
-                var s = Emulators.Installation(db.Settings, profile.InstallationId); if (!File.Exists(s.Executable)) throw new UserError("에뮬레이터 실행 파일을 먼저 설정하세요.");
-                if (new[] { "sh", "bash", "cmd", "powershell", "pwsh" }.Contains(Path.GetFileNameWithoutExtension(s.Executable).ToLowerInvariant())) throw new UserError("셸 대신 실제 에뮬레이터 실행 파일을 지정하세요.");
-                if (s.Executable.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase) || Path.GetFileNameWithoutExtension(s.Executable).Equals("flatpak", StringComparison.OrdinalIgnoreCase)) throw new UserError("AppImage/Flatpak 실행 추적은 아직 검증되지 않았습니다. 추출한 실제 실행 파일을 사용하거나 종료 후 웹에서 동기화하세요.");
+                var s = Emulators.Installation(db.Settings, profile.InstallationId);
+                if (clientPid is not null)
+                {
+                    if (!OperatingSystem.IsLinux() || s.Kind != "ryujinx" || clientPid <= 0)
+                        throw new UserError("Linux의 Ryujinx 실행 프로필을 선택하세요.");
+                }
+                else
+                {
+                    if (!File.Exists(s.Executable)) throw new UserError("에뮬레이터 실행 파일을 먼저 설정하세요.");
+                    if (s.Executable.EndsWith(".sh", StringComparison.OrdinalIgnoreCase))
+                        throw new UserError("ryujinx.sh는 emudeck 명령으로 실행하세요.");
+                    if (new[] { "sh", "bash", "cmd", "powershell", "pwsh" }.Contains(Path.GetFileNameWithoutExtension(s.Executable).ToLowerInvariant())) throw new UserError("셸 대신 실제 에뮬레이터 실행 파일을 지정하세요.");
+                    if (s.Executable.EndsWith(".AppImage", StringComparison.OrdinalIgnoreCase) || Path.GetFileNameWithoutExtension(s.Executable).Equals("flatpak", StringComparison.OrdinalIgnoreCase)) throw new UserError("AppImage/Flatpak 실행 추적은 아직 검증되지 않았습니다. 추출한 실제 실행 파일을 사용하거나 종료 후 웹에서 동기화하세요.");
+                }
                 var session = new LaunchSession(Guid.NewGuid().ToString("N"), "preparing", "실행 전 동기화를 준비합니다.", null, null, DateTimeOffset.UtcNow) { InstallationId = profile.InstallationId, LaunchProfileId = profileId }; db.Put("launch", session.Id, session);
-                launchTask = Task.Run(() => RunLaunch(session)); return session;
+                emuDeckExit = clientPid is null ? null : new(TaskCreationOptions.RunContinuationsAsynchronously);
+                launchTask = Task.Run(() => RunLaunch(session, clientPid, emuDeckExit)); return session;
             }
             finally { gate.Release(); }
         }
     }
-    private async Task RunLaunch(LaunchSession session)
+    private async Task RunLaunch(LaunchSession session, int? clientPid, TaskCompletionSource<bool>? exit)
     {
         Process? process = null; await gate.WaitAsync();
         try
@@ -451,30 +480,68 @@ public sealed class Coordinator
             var job = new Job(Guid.NewGuid().ToString("N"), "sync", "steam-pre", "queued", "실행 전 동기화", DateTimeOffset.UtcNow, []);
             session = session with { JobId = job.Id }; db.Put("launch", session.Id, session);
             job = await SyncInsideGate(job, null, null, Groups(session), true);
-            if (job.Status != "completed") { db.Put("launch", session.Id, session with { Status = "blocked", Message = "실행 전 동기화를 해결한 뒤 다시 실행하세요." }); return; }
-            var s = Emulators.Installation(db.Settings, session.InstallationId); ProcessGuard.EnsureIdle(db.Settings); var start = new ProcessStartInfo(s.Executable) { UseShellExecute = false, WorkingDirectory = string.IsNullOrWhiteSpace(s.WorkingDirectory) ? Path.GetDirectoryName(s.Executable)! : s.WorkingDirectory };
-            foreach (var argument in s.Arguments.Concat(Launch(session.LaunchProfileId).Arguments)) start.ArgumentList.Add(argument);
-            process = Process.Start(start) ?? throw new UserError("에뮬레이터 프로세스를 시작하지 못했습니다.");
-            session = session with { Status = "playing", Message = "에뮬레이터 실행 중입니다.", ProcessId = process.Id, ProcessStartedAt = process.StartTime.ToUniversalTime() }; db.Put("launch", session.Id, session);
+            if (job.Status != "completed") { db.Put("launch", session.Id, session with { Status = "blocked", Message = "실행 전 동기화를 해결한 뒤 다시 실행하세요." }); InterruptWaiting(); return; }
+            ProcessGuard.EnsureIdle(db.Settings);
+            if (clientPid is int pid)
+            {
+                process = Process.GetProcessById(pid);
+                if (process.HasExited) throw new UserError("Steam 실행 요청이 취소되었습니다.");
+            }
+            else
+            {
+                var s = Emulators.Installation(db.Settings, session.InstallationId); var start = new ProcessStartInfo(s.Executable) { UseShellExecute = false, WorkingDirectory = string.IsNullOrWhiteSpace(s.WorkingDirectory) ? Path.GetDirectoryName(s.Executable)! : s.WorkingDirectory };
+                foreach (var argument in s.Arguments.Concat(Launch(session.LaunchProfileId).Arguments)) start.ArgumentList.Add(argument);
+                process = Process.Start(start) ?? throw new UserError("에뮬레이터 프로세스를 시작하지 못했습니다.");
+            }
+            session = session with { Status = "playing", Message = "에뮬레이터 실행 중입니다.", ProcessId = process.Id, ProcessStartedAt = exit is null ? process.StartTime.ToUniversalTime() : null }; db.Put("launch", session.Id, session);
         }
-        catch (Exception e) { db.Put("launch", session.Id, session with { Status = "failed", Message = Friendly(e) }); return; }
+        catch (Exception e) { process?.Dispose(); db.Put("launch", session.Id, session with { Status = "failed", Message = Friendly(e) }); InterruptWaiting(); return; }
         finally { gate.Release(); }
-        try { await process.WaitForExitAsync(); await Task.Delay(1000); await FinishLaunch(session); } catch (Exception e) { db.Put("launch", session.Id, session with { Status = "failed", Message = Friendly(e) }); } finally { process.Dispose(); }
+        try
+        {
+            if (exit is null) await process.WaitForExitAsync();
+            else
+            {
+                using var cancel = new CancellationTokenSource();
+                var disconnected = process.WaitForExitAsync(cancel.Token);
+                await Task.WhenAny(exit.Task, disconnected);
+                cancel.Cancel();
+                if (!exit.Task.IsCompletedSuccessfully || !exit.Task.Result)
+                    throw new UserError("EmuDeck 실행이 중단되었습니다. 종료를 확인한 뒤 수동 동기화하세요.");
+            }
+            await Task.Delay(1000);
+            await FinishLaunch(session);
+        }
+        catch (Exception e)
+        {
+            db.Put("launch", session.Id, session with { Status = "needs-attention", Message = Friendly(e) });
+            InterruptWaiting();
+        }
+        finally { process.Dispose(); }
+    }
+    private void InterruptWaiting()
+    {
+        lock (launchLock)
+        foreach (var waiting in db.List<Job>("job").Where(j => j.Status == "waiting"))
+        {
+            db.Put("job", waiting.Id, waiting with { Status = "interrupted", Message = "실행 추적이 중단되어 대기 작업도 보류했습니다. 종료 확인 후 다시 요청하세요." });
+            db.Delete("sync-request", waiting.Id);
+        }
     }
     private async Task FinishLaunch(LaunchSession session)
     {
         await gate.WaitAsync(); try
         {
-            db.Put("launch", session.Id, session with { Status = "post-sync", Message = "종료 후 동기화 중입니다." });
+            lock (launchLock) db.Put("launch", session.Id, session with { Status = "post-sync", Message = "종료 후 동기화 중입니다." });
             var job = new Job(Guid.NewGuid().ToString("N"), "sync", "steam-post", "queued", "종료 후 동기화", DateTimeOffset.UtcNow, []);
             job = await SyncInsideGate(job, null, null, Groups(session));
-            db.Put("launch", session.Id, session with { Status = job.Status == "completed" ? "completed" : "needs-attention", Message = job.Message, JobId = job.Id });
             foreach (var waiting in db.List<Job>("job").Where(x => x.Status == "waiting").OrderBy(x => x.CreatedAt))
             {
                 var request = db.Get<QueuedSyncRequest>("sync-request", waiting.Id);
                 if (request is not null) await SyncInsideGate(waiting, request.BindingId, request.Resolution);
                 else db.Put("job", waiting.Id, waiting with { Status = "interrupted", Message = "대기 요청 정보가 없어 다시 동기화해야 합니다." });
             }
+            db.Put("launch", session.Id, session with { Status = job.Status == "completed" ? "completed" : "needs-attention", Message = job.Message, JobId = job.Id });
         }
         finally { gate.Release(); }
     }
@@ -495,10 +562,7 @@ public sealed class Coordinator
                 catch (InvalidOperationException) { }
             }
             db.Put("launch", session.Id, session with { Status = "needs-attention", Message = "중단된 실행 세션입니다. 프로세스 종료를 확인한 뒤 웹에서 동기화하세요." });
-            foreach (var waiting in db.List<Job>("job").Where(j => j.Status == "waiting"))
-            {
-                db.Put("job", waiting.Id, waiting with { Status = "interrupted", Message = "실행 추적이 중단되어 대기 작업도 보류했습니다. 종료 확인 후 다시 요청하세요." }); db.Delete("sync-request", waiting.Id);
-            }
+            InterruptWaiting();
         }
     }
     public static string Friendly(Exception e) => e switch
